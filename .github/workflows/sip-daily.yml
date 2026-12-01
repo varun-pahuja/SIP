@@ -1,27 +1,76 @@
-name: SIP Progress Activity Check
+name: SIP Activity Maintenance
 
 on:
   schedule:
-    # Six checks per day (UTC): 04:30, 07:30, 10:30, 13:30, 16:30, 19:30
-    # India Standard Time: 10:00, 13:00, 16:00, 19:00, 22:00, 01:00 next day
+    # Six scheduled maintenance checks per day (UTC).
     - cron: "30 4,7,10,13,16,19 * * *"
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: sip-maintenance
+  cancel-in-progress: false
 
 jobs:
-  activity-check:
+  maintenance:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout default branch
         uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+          fetch-depth: 0
 
-      - name: Show repository activity without manufacturing commits
+      - name: Set Git author
+        env:
+          GIT_AUTHOR_NAME: ${{ github.repository_owner }}
+          GIT_AUTHOR_EMAIL: ${{ vars.SIP_COMMIT_EMAIL }}
         shell: bash
         run: |
-          echo "Recent commits in SIP:"
-          git log -5 --format='%h %aI %an <%ae> %s'
-          echo
-          echo "GitHub associates genuine authored commits with your verified email."
-          echo "This workflow deliberately does not generate placeholder commits."
+          set -euo pipefail
+          if [[ -z "$GIT_AUTHOR_EMAIL" ]]; then
+            echo "::warning::Set repository variable SIP_COMMIT_EMAIL to an email verified on your GitHub account. Skipping attribution setup."
+            echo "SIP_COMMIT_READY=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          git config user.name "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          echo "SIP_COMMIT_READY=true" >> "$GITHUB_ENV"
+
+      - name: Refresh useful repository documentation when sources change
+        if: env.SIP_COMMIT_READY == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import json
+
+          paths = [Path("README.md"), Path("SIP_LOG.md")]
+          inventory = {
+              "source_files": [
+                  {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                  for path in paths if path.is_file()
+              ]
+          }
+          output = Path("SIP_SOURCE_INVENTORY.json")
+          new_text = json.dumps(inventory, indent=2, ensure_ascii=False) + "\n"
+          if not output.exists() or output.read_text() != new_text:
+              output.write_text(new_text)
+          PY
+
+      - name: Commit only substantive source-driven updates
+        if: env.SIP_COMMIT_READY == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add SIP_SOURCE_INVENTORY.json
+          if git diff --cached --quiet; then
+            echo "No new source changes; nothing to commit."
+            exit 0
+          fi
+          git commit -m "docs: refresh SIP source inventory"
+          git push
